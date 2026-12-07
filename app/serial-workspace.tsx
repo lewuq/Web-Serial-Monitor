@@ -7,6 +7,7 @@ import { Input } from '@/components/ui/input';
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from '@/components/ui/resizable';
 import { Slider } from '@/components/ui/slider';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { alignFields, parseHex, SerialFramer } from '@/lib/serial-data';
 import './serial-workspace.css';
 
 type SerialReader = { read: () => Promise<{ value?: Uint8Array; done: boolean }>; cancel: () => Promise<void>; releaseLock: () => void };
@@ -29,8 +30,8 @@ const PLOT_COLORS = ['#8FC31F', '#00A6A6', '#F4A340', '#B47AE8', '#ED6A5A', '#4C
 const now = () => new Date().toLocaleTimeString('en-GB', { hour12: false });
 const clamp = (value: number, min: number, max: number) => Math.min(Math.max(value, min), max);
 const numberPattern = /^[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?$/;
-const bytesToHex = (bytes: Uint8Array | number[]) => Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0').toUpperCase()).join(' ');
-const parseHex = (input: string) => { const normalized=input.replace(/0x/gi,'').replace(/[\s,;:_-]+/g,''); if(!normalized || normalized.length%2 || /[^0-9a-f]/i.test(normalized)) throw new Error('HEX data must contain complete byte pairs, for example: 01 0A FF.'); return new Uint8Array(normalized.match(/.{2}/g)!.map((pair)=>Number.parseInt(pair,16))); };
+const bytesToHex = (bytes: Uint8Array | readonly number[]) => Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0').toUpperCase()).join(' ');
+
 
 function flattenNumbers(value: unknown, prefix = '', output: { labels: string[]; values: number[] } = { labels: [], values: [] }) {
   if (typeof value === 'number' && Number.isFinite(value)) {
@@ -68,12 +69,16 @@ function parseSerialFields(line: string) {
     let suffix = 2;
     while (labels.includes(label)) label = `${baseLabel}.${suffix++}`;
     labels.push(label);
-    values.push(Number(match[2]));
+    const value = Number(match[2]);
+    values.push(Number.isFinite(value) ? value : NaN);
     previousEnd = keyValue.lastIndex;
   }
   if (values.length) return { values, labels };
-  const numericTokens = trimmed.split(/[\s,;|\t]+/).filter((token) => numberPattern.test(token));
-  return { values: numericTokens.map(Number), labels: numericTokens.map((_, index) => `Field ${index + 1}`) };
+  const columns = trimmed.split(/[,;|]/).map((column) => column.trim());
+  const numericTokens = columns.length > 1 && columns.every((column) => !column || numberPattern.test(column))
+    ? columns
+    : trimmed.split(/[\s,;|\t]+/).filter((token) => numberPattern.test(token));
+  return { values: numericTokens.map((token) => token && Number.isFinite(Number(token)) ? Number(token) : NaN), labels: numericTokens.map((_, index) => `Field ${index + 1}`) };
 }
 
 function LivePlot({ points, plots, windowSize, panOffset, verticalPan, verticalScale, zh, onPanOffset, onVerticalPan, onVerticalScale }: { points: DataPoint[]; plots: PlotConfig[]; windowSize: number; panOffset: number; verticalPan: number; verticalScale:number; zh: boolean; onPanOffset: (value: number) => void; onVerticalPan: (value: number) => void; onVerticalScale:(value:number)=>void }) {
@@ -115,7 +120,8 @@ function LivePlot({ points, plots, windowSize, panOffset, verticalPan, verticalS
     const path = valid.map(({ point, position }, index) => {
       const x = padding.left + (position / Math.max(visible.length - 1, 1)) * plotWidth;
       const y = padding.top + ((max - point.values[plot.field]) / range) * plotHeight;
-      return `${index ? 'L' : 'M'} ${x.toFixed(1)} ${y.toFixed(1)}`;
+      const continues = index > 0 && valid[index - 1].position === position - 1;
+      return `${continues ? 'L' : 'M'} ${x.toFixed(1)} ${y.toFixed(1)}`;
     }).join(' ');
     return { ...plot, path };
   });
@@ -238,6 +244,8 @@ export default function SerialWorkspace() {
   const [baudRate,setBaudRate] = useState(115200);
   const [connected,setConnected] = useState(false);
   const [connecting,setConnecting] = useState(false);
+  const [disconnecting,setDisconnecting] = useState(false);
+  const [droppedLogs,setDroppedLogs] = useState(0);
   const [demo,setDemo] = useState(false);
   const [plotPaused,setPlotPaused] = useState(false);
   const [plotResetKey,setPlotResetKey] = useState(0);
@@ -269,9 +277,12 @@ export default function SerialWorkspace() {
   const serialWriteQueueRef = useRef<Promise<void>>(Promise.resolve());
   const terminalGenerationRef = useRef(0);
   const readerRef = useRef<SerialReader|null>(null);
+  const readTaskRef = useRef<Promise<void>|null>(null);
+  const stoppingRef = useRef(false);
+  const mountedRef = useRef(false);
   const pointIndex = useRef(0);
   const partialLine = useRef('');
-  const partialBytes = useRef<number[]>([]);
+  const framerRef = useRef(new SerialFramer());
   const receiveEncodingRef = useRef<'utf-8'|'gbk'>('utf-8');
   const lastFragment = useRef('');
   const lastFragmentHex = useRef('');
@@ -295,26 +306,176 @@ export default function SerialWorkspace() {
   useEffect(()=>{setBrowserSupported(Boolean(navigator.serial));},[]);
   useEffect(()=>{const handlePageShow=(event:PageTransitionEvent)=>{if(event.persisted){clearPlotData();resetPlotView();}};window.addEventListener('pageshow',handlePageShow);return()=>window.removeEventListener('pageshow',handlePageShow);},[clearPlotData,resetPlotView]);
   useEffect(()=>{document.documentElement.lang=language==='zh'?'zh-CN':'en';setLogs((current)=>current.map((line)=>line.id===1?{...line,text:language==='zh'?'已就绪。支持整数、小数、科学计数法、带标签数值和 JSON 数值数据。':'Ready. Integer, decimal, scientific, labeled, and JSON numeric data are supported.'}:line));},[language]);
-  const appendLog = useCallback((direction:LogLine['direction'],text:string,rawHex?:string)=>{pendingLogsRef.current.push({id:Date.now()+Math.random(),time:now(),direction,text,rawHex});if(pendingLogsRef.current.length>MAX_PENDING_LOGS)pendingLogsRef.current.splice(0,pendingLogsRef.current.length-MAX_PENDING_LOGS);},[]);
-  const ingestLine = useCallback((line:string,showInTerminal=true,rawHex?:string)=>{const clean=line.trim();if(!clean)return;if(showInTerminal)appendLog('RX',clean,rawHex);const parsed=parseSerialFields(clean);if(!parsed.values.length)return;if(detectedFieldsRef.current.join('\u0000')!==parsed.labels.join('\u0000')){detectedFieldsRef.current=parsed.labels;setDetectedFields(parsed.labels);setPlots((current)=>current.map((plot,index)=>({...plot,field:plot.field<parsed.labels.length?plot.field:Math.min(index,parsed.labels.length-1)})));}pendingLatestRef.current=parsed.values;if(plotPausedRef.current)return;pointIndex.current+=1;pendingPointsRef.current.push({index:pointIndex.current,values:parsed.values});},[appendLog]);
-  useEffect(()=>{const timer=window.setInterval(()=>{if(!terminalPausedRef.current&&pendingLogsRef.current.length){const generation=terminalGenerationRef.current;const batch=pendingLogsRef.current.splice(0);setLogs((current)=>generation===terminalGenerationRef.current?[...current,...batch].slice(-MAX_LOG_LINES):current);}if(pendingLatestRef.current){setLiveValues(pendingLatestRef.current);pendingLatestRef.current=null;}if(pendingPointsRef.current.length){const batch=pendingPointsRef.current.splice(0);setPoints((current)=>[...current,...batch].slice(-MAX_POINTS));setPanOffset((offset)=>offset>0?offset+batch.length:0);}const fragment=partialLine.current.slice(-4096);const fragmentHex=bytesToHex(partialBytes.current);if(!terminalPausedRef.current&&(fragment!==lastFragment.current||fragmentHex!==lastFragmentHex.current)){lastFragment.current=fragment;lastFragmentHex.current=fragmentHex;setLiveFragment(fragment);setLiveFragmentHex(fragmentHex);}},80);return()=>window.clearInterval(timer);},[]);
+  const appendLog = useCallback((direction: LogLine['direction'], text: string, rawHex?: string) => {
+    const pending = pendingLogsRef.current;
+    pending.push({ id: Date.now() + Math.random(), time: now(), direction, text, rawHex });
+    if (pending.length > MAX_PENDING_LOGS) {
+      pending.shift();
+      setDroppedLogs((count) => count + 1);
+    }
+  }, []);
+  const ingestLine = useCallback((line: string) => {
+    const parsed = parseSerialFields(line);
+    if (!parsed.values.some(Number.isFinite)) return;
+    const { fields, values } = alignFields(detectedFieldsRef.current, parsed.labels, parsed.values);
+    if (fields !== detectedFieldsRef.current) {
+      detectedFieldsRef.current = fields;
+      setDetectedFields(fields);
+    }
+    pendingLatestRef.current = values;
+    if (plotPausedRef.current) return;
+    pointIndex.current += 1;
+    const pending = pendingPointsRef.current;
+    pending.push({ index: pointIndex.current, values });
+    if (pending.length > MAX_POINTS) pending.shift();
+  }, []);
+  useEffect(()=>{const timer=window.setInterval(()=>{if(!terminalPausedRef.current&&pendingLogsRef.current.length){const generation=terminalGenerationRef.current;const batch=pendingLogsRef.current.splice(0);setLogs((current)=>generation===terminalGenerationRef.current?[...current,...batch].slice(-MAX_LOG_LINES):current);}if(pendingLatestRef.current){setLiveValues(pendingLatestRef.current);pendingLatestRef.current=null;}if(pendingPointsRef.current.length){const batch=pendingPointsRef.current.splice(0);setPoints((current)=>[...current,...batch].slice(-MAX_POINTS));setPanOffset((offset)=>offset>0?offset+batch.length:0);}const fragment=partialLine.current.slice(-4096);const fragmentHex=bytesToHex(framerRef.current.fragment);if(!terminalPausedRef.current&&(fragment!==lastFragment.current||fragmentHex!==lastFragmentHex.current)){lastFragment.current=fragment;lastFragmentHex.current=fragmentHex;setLiveFragment(fragment);setLiveFragmentHex(fragmentHex);}},80);return()=>window.clearInterval(timer);},[]);
 
-  const readLoop = useCallback(async(port:BrowserSerialPort)=>{if(!port.readable)return;const reader=port.readable.getReader();readerRef.current=reader;const decode=(bytes:number[])=>{try{return new TextDecoder(receiveEncodingRef.current).decode(new Uint8Array(bytes));}catch{return new TextDecoder('utf-8').decode(new Uint8Array(bytes));}};try{while(true){const{value,done}=await reader.read();if(done)break;if(!value)continue;setBytesReceived((total)=>total+value.byteLength);for(const byte of value){if(byte===10||byte===13){const frame=partialBytes.current.splice(0);if(frame.length){const text=decode(frame);ingestLine(text,true,bytesToHex(frame));}}else partialBytes.current.push(byte);}partialLine.current=decode(partialBytes.current);}}catch(readError){if(portRef.current===port)setError(readError instanceof Error?readError.message:'Serial read failed.');}finally{if(partialBytes.current.length){const frame=partialBytes.current.splice(0);const text=decode(frame);if(text.trim())appendLog('RX',text.trim(),bytesToHex(frame));}partialLine.current='';lastFragment.current='';lastFragmentHex.current='';setLiveFragment('');setLiveFragmentHex('');reader.releaseLock();readerRef.current=null;if(portRef.current===port){portRef.current=null;setConnected(false);appendLog('SYS','Serial connection ended.');}}},[appendLog,ingestLine]);
-  const connect=async()=>{if(connectPendingRef.current||connected)return;setError('');if(!navigator.serial){setError('Web Serial is unavailable. Use Chrome or Edge over HTTPS or localhost.');return;}connectPendingRef.current=true;setConnecting(true);if(demoRunningRef.current)stopDemo(false);try{const port=await navigator.serial.requestPort();await port.open({baudRate});partialBytes.current=[];partialLine.current='';lastFragment.current='';lastFragmentHex.current='';clearPlotData();pendingLatestRef.current=null;setLiveValues([]);setDetectedFields([]);detectedFieldsRef.current=[];portRef.current=port;setPanOffset(0);setConnected(true);appendLog('SYS',`Connected at ${baudRate} baud.`);void readLoop(port);}catch(connectError){setError(connectError instanceof Error?connectError.message:'Could not open the serial port.');}finally{connectPendingRef.current=false;setConnecting(false);}};
-  const disconnect=useCallback(async()=>{const port=portRef.current;if(!port)return;portRef.current=null;setConnected(false);try{await readerRef.current?.cancel();await port.close();}catch{/* The stream can already be closed after a cable disconnect. */}readerRef.current=null;appendLog('SYS','Disconnected.');},[appendLog]);
-  useEffect(()=>()=>{const port=portRef.current;portRef.current=null;void readerRef.current?.cancel();if(port)void port.close().catch(()=>undefined);},[]);
+  const closePort = useCallback(async (port: BrowserSerialPort, message: string) => {
+    try {
+      await serialWriteQueueRef.current;
+      await port.close();
+    } catch (closeError) {
+      if (port.readable || port.writable) {
+        setError(closeError instanceof Error ? closeError.message : 'Could not close the serial port.');
+        return;
+      }
+    }
+    if (portRef.current === port) {
+      portRef.current = null;
+      setConnected(false);
+      appendLog('SYS', message);
+    }
+  }, [appendLog]);
+
+  const readLoop = useCallback(async (port: BrowserSerialPort) => {
+    const framer = framerRef.current;
+    const decode = (bytes: readonly number[]) => new TextDecoder(receiveEncodingRef.current).decode(Uint8Array.from(bytes));
+    try {
+      while (!stoppingRef.current && port.readable) {
+        const stream = port.readable;
+        const reader = stream.getReader();
+        readerRef.current = reader;
+        try {
+          while (!stoppingRef.current) {
+            const { value, done } = await reader.read();
+            if (done) return;
+            if (!value) continue;
+            setBytesReceived((total) => total + value.byteLength);
+            framer.push(value, (bytes, complete) => {
+              const text = decode(bytes).replace(/[\r\n]+$/, '');
+              appendLog('RX', text, bytesToHex(bytes));
+              if (complete) ingestLine(text);
+            });
+            partialLine.current = decode(framer.fragment);
+          }
+        } catch (readError) {
+          if (stoppingRef.current) return;
+          if (!port.readable || port.readable === stream) throw readError;
+          setError(readError instanceof Error ? readError.message : 'Serial read failed.');
+          const interrupted = framer.clear();
+          if (interrupted.length) appendLog('RX', decode(interrupted), bytesToHex(interrupted));
+        } finally {
+          reader.releaseLock();
+          readerRef.current = null;
+        }
+      }
+    } catch (readError) {
+      setError(readError instanceof Error ? readError.message : 'Serial read failed.');
+    } finally {
+      const bytes = framer.take();
+      if (bytes.length) appendLog('RX', decode(bytes), bytesToHex(bytes));
+      partialLine.current = '';
+      lastFragment.current = '';
+      lastFragmentHex.current = '';
+      setLiveFragment('');
+      setLiveFragmentHex('');
+      const message = stoppingRef.current ? 'Disconnected.' : 'Serial connection ended.';
+      stoppingRef.current = true;
+      await closePort(port, message);
+      readTaskRef.current = null;
+    }
+  }, [appendLog, closePort, ingestLine]);
+  const connect = async () => {
+    if (connectPendingRef.current || portRef.current) return;
+    setError('');
+    if (!navigator.serial) {
+      setError('Web Serial is unavailable. Use Chrome or Edge over HTTPS or localhost.');
+      return;
+    }
+    connectPendingRef.current = true;
+    setConnecting(true);
+    if (demoRunningRef.current) stopDemo(false);
+    try {
+      const port = await navigator.serial.requestPort();
+      if (!mountedRef.current) return;
+      await port.open({ baudRate });
+      if (!mountedRef.current) {
+        await port.close();
+        return;
+      }
+      framerRef.current = new SerialFramer();
+      partialLine.current = '';
+      lastFragment.current = '';
+      lastFragmentHex.current = '';
+      clearPlotData();
+      pendingLatestRef.current = null;
+      setLiveValues([]);
+      setDetectedFields([]);
+      detectedFieldsRef.current = [];
+      stoppingRef.current = false;
+      portRef.current = port;
+      setPanOffset(0);
+      setConnected(true);
+      appendLog('SYS', 'Connected at ' + baudRate + ' baud.');
+      readTaskRef.current = readLoop(port);
+    } catch (connectError) {
+      setError(connectError instanceof Error ? connectError.message : 'Could not open the serial port.');
+    } finally {
+      connectPendingRef.current = false;
+      setConnecting(false);
+    }
+  };
+  const disconnect = useCallback(async () => {
+    const port = portRef.current;
+    if (!port) return;
+    stoppingRef.current = true;
+    setDisconnecting(true);
+    try {
+      const task = readTaskRef.current;
+      if (task) {
+        await readerRef.current?.cancel();
+        await task;
+      } else {
+        await closePort(port, 'Disconnected.');
+      }
+    } catch (disconnectError) {
+      setError(disconnectError instanceof Error ? disconnectError.message : 'Could not disconnect the serial port.');
+    } finally {
+      setDisconnecting(false);
+    }
+  }, [closePort]);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      void disconnect();
+    };
+  }, [disconnect]);
   const stopDemo=useCallback((announce=true)=>{demoRunningRef.current=false;if(demoTimerRef.current!==null){window.clearInterval(demoTimerRef.current);demoTimerRef.current=null;}setDemo(false);if(announce)appendLog('SYS','Demo stream stopped.');},[appendLog]);
-  const toggleDemo=()=>{if(demoRunningRef.current)return stopDemo();if(connected||connectPendingRef.current)return;demoRunningRef.current=true;setPanOffset(0);setDemo(true);appendLog('SYS','Demo stream started.');demoTimerRef.current=window.setInterval(()=>{if(!demoRunningRef.current)return;const t=Date.now()/720;ingestLine(`accel(m/s^2) x=${(Math.sin(t)*8).toFixed(3)} y=${(Math.cos(t*.72)*7).toFixed(3)} z=${(8.6+Math.sin(t*.45)).toFixed(3)} gyro(rad/s) x=${(Math.sin(t*.4)*2).toFixed(3)} y=${(Math.cos(t*.55)*3).toFixed(3)} z=${(Math.sin(t*.8)*1.5).toFixed(3)} euler(deg) roll=${(Math.sin(t*.32)*55).toFixed(2)} pitch=${(Math.cos(t*.41)*35).toFixed(2)} yaw=${(((t*22)%360)-180).toFixed(2)}`,true);},120);};
+  const toggleDemo=()=>{if(demoRunningRef.current)return stopDemo();if(connected||connectPendingRef.current)return;demoRunningRef.current=true;setPanOffset(0);setDemo(true);appendLog('SYS','Demo stream started.');demoTimerRef.current=window.setInterval(()=>{if(!demoRunningRef.current)return;const t=Date.now()/720;const text=`accel(m/s^2) x=${(Math.sin(t)*8).toFixed(3)} y=${(Math.cos(t*.72)*7).toFixed(3)} z=${(8.6+Math.sin(t*.45)).toFixed(3)} gyro(rad/s) x=${(Math.sin(t*.4)*2).toFixed(3)} y=${(Math.cos(t*.55)*3).toFixed(3)} z=${(Math.sin(t*.8)*1.5).toFixed(3)} euler(deg) roll=${(Math.sin(t*.32)*55).toFixed(2)} pitch=${(Math.cos(t*.41)*35).toFixed(2)} yaw=${(((t*22)%360)-180).toFixed(2)}`;appendLog('RX',text);ingestLine(text);},120);};
   useEffect(()=>()=>{demoRunningRef.current=false;if(demoTimerRef.current!==null)window.clearInterval(demoTimerRef.current);},[]);
   useEffect(()=>{if(autoScroll&&!terminalPaused)terminalRef.current?.scrollTo({top:terminalRef.current.scrollHeight});},[logs,liveFragment,autoScroll,terminalPaused]);
-  useEffect(()=>{if(!document.modelContext?.registerTool)return;const lifecycle=new AbortController();void Promise.resolve(document.modelContext.registerTool({name:'clear_monitor_data',title:'Clear monitor data',description:'Clear plot samples and terminal output.',inputSchema:{type:'object',properties:{},additionalProperties:false},annotations:{readOnlyHint:false,untrustedContentHint:false},execute:()=>{terminalGenerationRef.current+=1;pendingLogsRef.current=[];pendingPointsRef.current=[];pendingLatestRef.current=null;partialLine.current='';partialBytes.current=[];lastFragment.current='';lastFragmentHex.current='';setLiveFragment('');setLiveFragmentHex('');setPoints([]);setLiveValues([]);setLogs([]);setBytesReceived(0);return{cleared:true};}},{signal:lifecycle.signal})).catch(()=>undefined);return()=>lifecycle.abort();},[]);
+  useEffect(()=>{if(!document.modelContext?.registerTool)return;const lifecycle=new AbortController();void Promise.resolve(document.modelContext.registerTool({name:'clear_monitor_data',title:'Clear monitor data',description:'Clear plot samples and terminal output.',inputSchema:{type:'object',properties:{},additionalProperties:false},annotations:{readOnlyHint:false,untrustedContentHint:false},execute:()=>{terminalGenerationRef.current+=1;pendingLogsRef.current=[];pendingPointsRef.current=[];pendingLatestRef.current=null;partialLine.current='';framerRef.current.clear();lastFragment.current='';lastFragmentHex.current='';setLiveFragment('');setLiveFragmentHex('');setPoints([]);setLiveValues([]);setLogs([]);setBytesReceived(0);return{cleared:true};}},{signal:lifecycle.signal})).catch(()=>undefined);return()=>lifecycle.abort();},[]);
 
-  const enqueueSerialWrite=useCallback(async(payload:Uint8Array,logText:string)=>{const targetPort=portRef.current;if(!targetPort?.writable){setError(language==='zh'?'发送前请先连接串口设备。':'Connect a serial device before sending data.');return false;}const operation=serialWriteQueueRef.current.then(async()=>{if(portRef.current!==targetPort||!targetPort.writable)throw new Error(language==='zh'?'串口连接已变化，数据未发送。':'Serial connection changed before the data could be sent.');let writer:SerialWriter|undefined;try{writer=targetPort.writable.getWriter();await writer.write(payload);appendLog('TX',logText,bytesToHex(payload));}finally{writer?.releaseLock();}});serialWriteQueueRef.current=operation.then(()=>undefined,()=>undefined);try{await operation;return true;}catch(sendError){setError(sendError instanceof Error?sendError.message:(language==='zh'?'串口发送失败。':'Serial write failed.'));return false;}},[appendLog,language]);
-  const sendMessage=async()=>{const text=message.trim();if(!text)return;let payload:Uint8Array;try{payload=sendFormat==='hex'?parseHex(text):new TextEncoder().encode(`${text}\n`);}catch(sendError){setError(sendError instanceof Error?sendError.message:'Invalid HEX data.');return;}if(await enqueueSerialWrite(payload,sendFormat==='hex'?bytesToHex(payload):text))setMessage('');};
+  const enqueueSerialWrite=useCallback(async(payload:Uint8Array,logText:string)=>{const targetPort=portRef.current;if(stoppingRef.current||!targetPort?.writable){setError(language==='zh'?'发送前请先连接串口设备。':'Connect a serial device before sending data.');return false;}const operation=serialWriteQueueRef.current.then(async()=>{if(stoppingRef.current||portRef.current!==targetPort||!targetPort.writable)throw new Error(language==='zh'?'串口连接已变化，数据未发送。':'Serial connection changed before the data could be sent.');let writer:SerialWriter|undefined;try{writer=targetPort.writable.getWriter();await writer.write(payload);appendLog('TX',logText,bytesToHex(payload));}finally{writer?.releaseLock();}});serialWriteQueueRef.current=operation.then(()=>undefined,()=>undefined);try{await operation;return true;}catch(sendError){setError(sendError instanceof Error?sendError.message:(language==='zh'?'串口发送失败。':'Serial write failed.'));return false;}},[appendLog,language]);
+  const sendMessage=async()=>{const text=message.trim();if(!text)return;let payload:Uint8Array;try{payload=sendFormat==='hex'?parseHex(text):new TextEncoder().encode(`${text}\n`);}catch(sendError){setError(sendError instanceof Error?sendError.message:'Invalid HEX data.');return;}if(await enqueueSerialWrite(payload,sendFormat==='hex'?bytesToHex(payload):text))setMessage((current) => current === message ? '' : current);};
   const sendCommand=async(command:string)=>{const text=command.trim();if(!text)return;await enqueueSerialWrite(new TextEncoder().encode(`${text}\n`),text);};
   const sendPid=async(p:number,i:number,d:number)=>{const command=`PID P=${p.toFixed(3)} I=${i.toFixed(3)} D=${d.toFixed(3)}`;await enqueueSerialWrite(new TextEncoder().encode(`${command}\n`),command);};
-  const displayedLog=(line:LogLine)=>displayFormat==='hex'?(line.rawHex??bytesToHex(new TextEncoder().encode(line.text))):line.text;
-  const copyTerminal=async()=>{const content=[...logs.map((line)=>`${line.time} ${line.direction} ${displayedLog(line)}`),liveFragment?`RX ${displayFormat==='hex'?liveFragmentHex:liveFragment}`:''].filter(Boolean).join('\n');try{await navigator.clipboard.writeText(content);setCopied(true);window.setTimeout(()=>setCopied(false),1500);}catch{setError('Could not copy terminal output.');}};
+  const displayedLog=(line:LogLine)=>displayFormat==='hex'&&line.direction!=='SYS'?(line.rawHex??bytesToHex(new TextEncoder().encode(line.text))):line.text;
+  const visibleLogs = displayFormat === 'hex' ? logs : logs.filter((line) => line.text.length > 0);
+  const fragment = displayFormat === 'hex' ? liveFragmentHex : liveFragment;
+  const copyTerminal=async()=>{const content=[...visibleLogs.map((line)=>`${line.time} ${line.direction} ${displayedLog(line)}`),fragment?`RX ${fragment}`:''].filter(Boolean).join('\n');try{await navigator.clipboard.writeText(content);setCopied(true);window.setTimeout(()=>setCopied(false),1500);}catch{setError('Could not copy terminal output.');}};
   const latest=liveValues;
   const values=useMemo(()=>plots.map((plot)=>Number.isFinite(latest[plot.field])?latest[plot.field].toFixed(2):'—'),[latest,plots]);
   const addPlot=()=>setPlots((current)=>{const id=nextPlotId.current++;const nextUnusedField=detectedFields.findIndex((_,field)=>!current.some((plot)=>plot.field===field));return[...current,{id,name:`Plot ${id}`,color:PLOT_COLORS[(id-1)%PLOT_COLORS.length],field:nextUnusedField>=0?nextUnusedField:0}];});
@@ -322,13 +483,13 @@ export default function SerialWorkspace() {
   const addWorkspaceItem=(type:ComponentType)=>{if(workspaceItems.length>=3){setError(language==='zh'?'遥测控制台最多支持 3 个组件。':'The telemetry console supports up to three components.');return;}setWorkspaceItems((current)=>[...current,{id:nextWorkspaceId.current++,type}]);};
   const beginComponentDrag=(event:import('react').DragEvent<HTMLButtonElement>,type:ComponentType)=>{event.dataTransfer.effectAllowed='copy';event.dataTransfer.setData('application/x-web-serial-component',type);};
   const dropComponent=(event:import('react').DragEvent<HTMLElement>)=>{event.preventDefault();if(workspaceItems.length>=3){setError(language==='zh'?'遥测控制台最多支持 3 个组件。':'The telemetry console supports up to three components.');return;}const type=event.dataTransfer.getData('application/x-web-serial-component') as ComponentType;if(!COMPONENT_TYPES.includes(type))return;addWorkspaceItem(type);};
-  const clearTerminal=()=>{terminalGenerationRef.current+=1;pendingLogsRef.current=[];lastFragment.current=partialLine.current.slice(-4096);lastFragmentHex.current=bytesToHex(partialBytes.current);setLiveFragment('');setLiveFragmentHex('');setLogs([]);};
+  const clearTerminal=()=>{terminalGenerationRef.current+=1;pendingLogsRef.current=[];framerRef.current.clear();partialLine.current='';lastFragment.current='';lastFragmentHex.current='';setDroppedLogs(0);setLiveFragment('');setLiveFragmentHex('');setLogs([]);};
   const zh=language==='zh';
-  const statusText=connecting?(zh?'正在连接':'Connecting'):connected?(zh?'已连接':'Connected'):demo?(zh?'演示数据':'Demo stream'):(zh?'未连接':'Disconnected');
+  const statusText=disconnecting?(zh?'正在断开':'Disconnecting'):connecting?(zh?'正在连接':'Connecting'):connected?(zh?'已连接':'Connected'):demo?(zh?'演示数据':'Demo stream'):(zh?'未连接':'Disconnected');
 
   const terminalPanel=<Tabs defaultValue="terminal" className="sm-terminal sm-card">
     <div className="sm-terminal-head"><TabsList><TabsTrigger value="terminal">{zh?'终端':'Terminal'}</TabsTrigger><TabsTrigger value="format">{zh?'数据格式':'Data format'}</TabsTrigger></TabsList><div className="sm-terminal-actions"><span className={connected||demo?'streaming':''}><i/>{terminalPaused?(zh?'输出已暂停':'Output paused'):connected||demo?(zh?'RX 实时':'RX live'):(zh?'RX 空闲':'RX idle')}</span><span><ArrowDownToLine size={14}/>{bytesReceived.toLocaleString()} {zh?'字节':'bytes'}</span><select className="sm-terminal-select" value={receiveEncoding} onChange={(event)=>setReceiveEncoding(event.target.value as 'utf-8'|'gbk')} aria-label={zh?'接收编码':'Receive encoding'}><option value="utf-8">UTF-8</option><option value="gbk">GBK / GB2312</option></select><select className="sm-terminal-select" value={displayFormat} onChange={(event)=>setDisplayFormat(event.target.value as 'text'|'hex')} aria-label={zh?'显示格式':'Display format'}><option value="text">{zh?'文本':'Text'}</option><option value="hex">HEX</option></select><Button variant="ghost" size="sm" onClick={copyTerminal}><Copy size={14}/>{copied?(zh?'已复制':'Copied'):(zh?'复制':'Copy')}</Button><Button variant="ghost" size="sm" onClick={()=>setTerminalPaused((value)=>!value)}>{terminalPaused?<Play size={14}/>:<Pause size={14}/>} {terminalPaused?(zh?'继续':'Resume'):(zh?'暂停':'Pause')}</Button><Button variant="ghost" size="sm" onClick={clearTerminal}><Eraser size={14}/>{zh?'清空':'Clear'}</Button></div></div>
-    <TabsContent value="terminal" className="sm-terminal-content"><div className="sm-output" ref={terminalRef} aria-live="polite" onScroll={(event)=>{const element=event.currentTarget;setAutoScroll(element.scrollHeight-element.scrollTop-element.clientHeight<28);}}>{logs.map((line)=><div className="sm-log" key={line.id}><time>{line.time}</time><b className={line.direction.toLowerCase()}>{line.direction}</b><code>{displayedLog(line)}</code></div>)}{liveFragment&&<div className="sm-log sm-fragment"><time>{now()}</time><b className="rx">RX</b><code>{displayFormat==='hex'?liveFragmentHex:liveFragment}<span className="sm-caret"/></code></div>}{!logs.length&&!liveFragment&&<div className="sm-terminal-empty"><TerminalSquare size={20}/><span>{zh?'等待串口输出':'Waiting for serial output'}</span></div>}</div><div className="sm-terminal-footer"><button className={autoScroll?'active':''} onClick={()=>setAutoScroll((value)=>!value)}>{zh?'自动滚动':'Auto-scroll'} {autoScroll?(zh?'开启':'on'):(zh?'关闭':'off')}</button><span>{logs.length} {zh?'行已保留':'lines retained'}</span></div><div className="sm-send"><div className="sm-send-mode" role="group" aria-label={zh?'发送格式':'Send format'}><button type="button" className={sendFormat==='text'?'active':''} aria-pressed={sendFormat==='text'} onClick={()=>setSendFormat('text')}>{zh?'字符串':'String'}</button><button type="button" className={sendFormat==='hex'?'active':''} aria-pressed={sendFormat==='hex'} onClick={()=>setSendFormat('hex')}>HEX</button></div><Input value={message} onChange={(event)=>setMessage(event.target.value)} onKeyDown={(event)=>event.key==='Enter'&&void sendMessage()} placeholder={sendFormat==='hex'?(zh?'输入 HEX 字节，例如 01 0A FF':'Enter HEX bytes, e.g. 01 0A FF'):(zh?'输入命令并按 Enter':'Type a command and press Enter')} aria-label={zh?'串口命令':'Serial command'}/><Button variant="outline" size="icon" className="sm-send-clear" onClick={()=>setMessage('')} disabled={!message} aria-label={zh?'清除发送内容':'Clear send input'}><Eraser size={15}/></Button><Button className="sm-send-submit" disabled={!connected||!message.trim()} onClick={sendMessage}><Send size={16}/>{zh?'发送':'Send'}</Button></div></TabsContent>
+    <TabsContent value="terminal" className="sm-terminal-content"><div className="sm-output" ref={terminalRef} aria-live="polite" onScroll={(event)=>{const element=event.currentTarget;setAutoScroll(element.scrollHeight-element.scrollTop-element.clientHeight<28);}}>{visibleLogs.map((line)=><div className="sm-log" key={line.id}><time>{line.time}</time><b className={line.direction.toLowerCase()}>{line.direction}</b><code>{displayedLog(line)}</code></div>)}{fragment&&<div className="sm-log sm-fragment"><time>{now()}</time><b className="rx">RX</b><code>{displayFormat==='hex'?liveFragmentHex:liveFragment}<span className="sm-caret"/></code></div>}{!visibleLogs.length&&!fragment&&<div className="sm-terminal-empty"><TerminalSquare size={20}/><span>{zh?'等待串口输出':'Waiting for serial output'}</span></div>}</div><div className="sm-terminal-footer"><button className={autoScroll?'active':''} onClick={()=>setAutoScroll((value)=>!value)}>{zh?'自动滚动':'Auto-scroll'} {autoScroll?(zh?'开启':'on'):(zh?'关闭':'off')}</button><span>{visibleLogs.length} {zh?'行已保留':'lines retained'}</span>{droppedLogs>0&&<span>{droppedLogs} {zh?'行因待显示队列已满而丢弃':'lines dropped while waiting to display'}</span>}</div><div className="sm-send"><div className="sm-send-mode" role="group" aria-label={zh?'发送格式':'Send format'}><button type="button" className={sendFormat==='text'?'active':''} aria-pressed={sendFormat==='text'} onClick={()=>setSendFormat('text')}>{zh?'字符串':'String'}</button><button type="button" className={sendFormat==='hex'?'active':''} aria-pressed={sendFormat==='hex'} onClick={()=>setSendFormat('hex')}>HEX</button></div><Input value={message} onChange={(event)=>setMessage(event.target.value)} onKeyDown={(event)=>event.key==='Enter'&&!event.nativeEvent.isComposing&&!disconnecting&&void sendMessage()} placeholder={sendFormat==='hex'?(zh?'输入 HEX 字节，例如 01 0A FF':'Enter HEX bytes, e.g. 01 0A FF'):(zh?'输入命令并按 Enter':'Type a command and press Enter')} aria-label={zh?'串口命令':'Serial command'}/><Button variant="outline" size="icon" className="sm-send-clear" onClick={()=>setMessage('')} disabled={!message} aria-label={zh?'清除发送内容':'Clear send input'}><Eraser size={15}/></Button><Button className="sm-send-submit" disabled={!connected||disconnecting||!message.trim()} onClick={sendMessage}><Send size={16}/>{zh?'发送':'Send'}</Button></div></TabsContent>
     <TabsContent value="format" className="sm-format">
       <div className="sm-format-intro"><div className="sm-component-icon"><Braces size={18}/></div><div><strong>{zh?'当前解析器真实支持的格式':'Formats the current parser actually supports'}</strong><p>{zh?'解析器会逐行尝试文本 JSON、带标签的键值对，最后尝试分隔数值。只提取有限的整数或浮点数。':'Each completed text line is tried as JSON, labeled key/value text, then delimited numbers. Only finite integers and floating-point values are extracted.'}</p></div></div>
       <div className="sm-format-warning"><strong>{zh?'协议范围':'Protocol scope'}</strong><span>{zh?'当前版本仅支持 UTF-8/ASCII 文本帧，包括分隔数值、带名称字段和 JSON。尚未实现任何二进制浮点帧或原始字节流解析。':'This release accepts UTF-8/ASCII text frames: delimited values, named fields, and JSON. Binary floating-point frames and raw byte-stream parsing are not implemented.'}</span></div>
@@ -344,14 +505,14 @@ export default function SerialWorkspace() {
   </Tabs>;
 
   return <main className={`sm-shell ${darkMode?'dark':''}`}>
-    <header className="sm-topbar"><div className="sm-brand"><div className="sm-brand-mark"><Radio size={19}/></div><div><h1>Web Serial Monitor</h1><p>{zh?'设备数据工作台':'Device data workspace'}</p></div></div><div className="sm-connection-strip"><label className="sm-baud"><span>{zh?'波特率':'Baud'}</span><select value={baudRate} onChange={(event)=>setBaudRate(Number(event.target.value))} disabled={connected||connecting}>{[9600,19200,38400,57600,115200,230400,460800,921600].map((rate)=><option key={rate}>{rate}</option>)}</select></label><div className={`sm-status ${connected||demo||connecting?'online':''}`}><span/>{statusText}</div><div className="sm-language-switch" role="group" aria-label={zh?'界面语言':'Interface language'}><button type="button" className={zh?'active':''} aria-pressed={zh} onClick={()=>setLanguage('zh')}>中文</button><button type="button" className={!zh?'active':''} aria-pressed={!zh} onClick={()=>setLanguage('en')}>EN</button></div><Button variant="outline" size="icon" className="sm-theme-toggle" onClick={()=>setDarkMode((current)=>!current)} aria-label={darkMode?(zh?'使用浅色主题':'Use light theme'):(zh?'使用深色主题':'Use dark theme')}>{darkMode?<Sun size={16}/>:<Moon size={16}/>}</Button><a className="sm-github-link" href="https://github.com/lewuq/Web-Serial-Monitor" target="_blank" rel="noopener noreferrer" aria-label={zh?'在 GitHub 查看仓库':'View repository on GitHub'} title={zh?'在 GitHub 查看仓库':'View repository on GitHub'}><svg width="18" height="18" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.23.48-2.7-1.07-2.7-1.07-.36-.92-.88-1.16-.88-1.16-.72-.49.05-.48.05-.48.8.06 1.22.82 1.22.82.71 1.21 1.87.86 2.33.66.07-.51.28-.86.51-1.06-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.65 7.65 0 0 1 2-.27c.68 0 1.36.09 2 .27 1.53-1.03 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.28.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.19 0 .21.15.45.55.38A8.013 8.013 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg></a><Button className="sm-connect" disabled={connecting} onClick={connected?disconnect:connect}>{connected?<Unplug size={16}/>:<Usb size={16}/>} {connected?(zh?'断开连接':'Disconnect'):connecting?(zh?'正在连接':'Connecting…'):(zh?'连接设备':'Connect device')}</Button></div></header>
+    <header className="sm-topbar"><div className="sm-brand"><div className="sm-brand-mark"><Radio size={19}/></div><div><h1>Web Serial Monitor</h1><p>{zh?'设备数据工作台':'Device data workspace'}</p></div></div><div className="sm-connection-strip"><label className="sm-baud"><span>{zh?'波特率':'Baud'}</span><select value={baudRate} onChange={(event)=>setBaudRate(Number(event.target.value))} disabled={connected||connecting}>{[9600,19200,38400,57600,115200,230400,460800,921600].map((rate)=><option key={rate}>{rate}</option>)}</select></label><div className={`sm-status ${connected||demo||connecting?'online':''}`}><span/>{statusText}</div><div className="sm-language-switch" role="group" aria-label={zh?'界面语言':'Interface language'}><button type="button" className={zh?'active':''} aria-pressed={zh} onClick={()=>setLanguage('zh')}>中文</button><button type="button" className={!zh?'active':''} aria-pressed={!zh} onClick={()=>setLanguage('en')}>EN</button></div><Button variant="outline" size="icon" className="sm-theme-toggle" onClick={()=>setDarkMode((current)=>!current)} aria-label={darkMode?(zh?'使用浅色主题':'Use light theme'):(zh?'使用深色主题':'Use dark theme')}>{darkMode?<Sun size={16}/>:<Moon size={16}/>}</Button><a className="sm-github-link" href="https://github.com/lewuq/Web-Serial-Monitor" target="_blank" rel="noopener noreferrer" aria-label={zh?'在 GitHub 查看仓库':'View repository on GitHub'} title={zh?'在 GitHub 查看仓库':'View repository on GitHub'}><svg width="18" height="18" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.23.48-2.7-1.07-2.7-1.07-.36-.92-.88-1.16-.88-1.16-.72-.49.05-.48.05-.48.8.06 1.22.82 1.22.82.71 1.21 1.87.86 2.33.66.07-.51.28-.86.51-1.06-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.65 7.65 0 0 1 2-.27c.68 0 1.36.09 2 .27 1.53-1.03 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.28.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.19 0 .21.15.45.55.38A8.013 8.013 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg></a><Button className="sm-connect" disabled={connecting||disconnecting} onClick={connected?disconnect:connect}>{connected?<Unplug size={16}/>:<Usb size={16}/>} {connected?(zh?'断开连接':'Disconnect'):connecting?(zh?'正在连接':'Connecting…'):(zh?'连接设备':'Connect device')}</Button></div></header>
     <nav className="sm-mobile-component-strip" aria-label={zh?'组件库':'Components'}>{COMPONENT_TYPES.map((type)=><button key={type} disabled={workspaceItems.length>=3} onClick={()=>addWorkspaceItem(type)}><ComponentGlyph type={type}/><span>{componentName(type,zh)}</span></button>)}</nav>
     <div className="sm-workspace"><aside className="sm-sidebar"><div className="sm-sidebar-section"><p className="sm-eyebrow">{zh?'工作区':'Workspace'}</p><div className="sm-nav active"><LineChart size={18}/><span>{zh?'遥测工作台':'Telemetry Studio'}</span><i className={connected||demo?'live':''}>{connected||demo?(zh?'实时':'Live'):''}</i></div></div>
       <div className="sm-sidebar-section"><div className="sm-section-row"><p className="sm-eyebrow">{zh?'绘图绑定':'Plot bindings'}</p><div className="sm-binding-actions">{detectedFields.length>0&&<Button variant="ghost" size="sm" className="sm-add-plot" onClick={addAllFields}>{zh?'全部添加':'Add all'}</Button>}<Button variant="ghost" size="sm" className="sm-add-plot" onClick={addPlot}><Plus size={14}/>{zh?'添加':'Add'}</Button></div></div><p className="sm-channel-help">{detectedFields.length?(zh?`检测到 ${detectedFields.length} 个数值字段`:`${detectedFields.length} numeric fields detected`):(zh?'连接设备后自动发现字段':'Connect a device to discover fields')}</p>{plots.map((plot,index)=><div className="sm-channel" key={plot.id}><span style={{background:plot.color}}/><label>{zh?`曲线 ${index+1}`:plot.name}</label><select value={plot.field} onChange={(event)=>setPlots((current)=>current.map((item)=>item.id===plot.id?{...item,field:Number(event.target.value)}:item))} disabled={!detectedFields.length}>{detectedFields.length?detectedFields.map((fieldName,field)=><option value={field} key={`${fieldName}-${field}`}>{fieldName}</option>):<option>{zh?'等待数据':'Waiting for data'}</option>}</select><strong>{values[index]}</strong><button className="sm-remove-plot" onClick={()=>setPlots((current)=>current.filter((item)=>item.id!==plot.id))} aria-label={zh?`删除曲线 ${index+1}`:`Remove ${plot.name}`}><Trash2 size={13}/></button></div>)}{!plots.length&&<div className="sm-no-plots">{zh?'尚未添加曲线':'No plots added'}</div>}</div>
       <ComponentPalette zh={zh} atCapacity={workspaceItems.length>=3} onDragStart={beginComponentDrag} onAdd={addWorkspaceItem}/>
       <div className="sm-device"><Plug size={18}/><div><strong>Web Serial</strong><span>{browserSupported?(zh?'当前浏览器可用':'Available in this browser'):(zh?'需要 Chrome 或 Edge':'Chrome or Edge required')}</span></div></div></aside>
       <section className="sm-main">
-        <ResizablePanelGroup orientation="vertical" className="sm-workbench-stack"><ResizablePanel id="telemetry-components" defaultSize="64%" minSize="34%"><div className="sm-console-panel-wrap"><TelemetryControlConsole items={workspaceItems} latest={latest} points={points} plots={plots} detectedFields={detectedFields} plotWindow={plotWindow} panOffset={panOffset} verticalPan={verticalPan} plotPaused={plotPaused} resetKey={plotResetKey} zh={zh} connected={connected} toolbarActions={<div className="sm-actions sm-console-actions"><Button variant="outline" size="sm" className={demo?'sm-demo-stop':'sm-demo-start'} onClick={toggleDemo} disabled={connected||connecting}>{demo?<CircleStop size={14}/>:<Play size={14}/>} {demo?(zh?'停止演示':'Stop demo'):(zh?'运行演示':'Run demo')}</Button></div>} onDrop={dropComponent} onRemove={(id)=>setWorkspaceItems((current)=>current.filter((item)=>item.id!==id))} onSendPid={sendPid} onSendCommand={sendCommand} onPanOffset={setPanOffset} onVerticalPan={setVerticalPan} onTogglePlotPaused={()=>setPlotPaused((value)=>!value)} onResetView={resetPlotView} onClearPlot={()=>{clearPlotData();setPanOffset(0);}}/></div></ResizablePanel><ResizableHandle withHandle className="sm-stack-resize-handle" aria-label={zh?'上下拖动调整控制台和终端高度':'Drag vertically to resize the console and terminal'}/><ResizablePanel id="telemetry-terminal" defaultSize="36%" minSize="22%"><div className="sm-terminal-panel-wrap">{terminalPanel}</div></ResizablePanel></ResizablePanelGroup>
+        <ResizablePanelGroup orientation="vertical" className="sm-workbench-stack"><ResizablePanel id="telemetry-components" defaultSize="64%" minSize="34%"><div className="sm-console-panel-wrap"><TelemetryControlConsole items={workspaceItems} latest={latest} points={points} plots={plots} detectedFields={detectedFields} plotWindow={plotWindow} panOffset={panOffset} verticalPan={verticalPan} plotPaused={plotPaused} resetKey={plotResetKey} zh={zh} connected={connected&&!disconnecting} toolbarActions={<div className="sm-actions sm-console-actions"><Button variant="outline" size="sm" className={demo?'sm-demo-stop':'sm-demo-start'} onClick={toggleDemo} disabled={connected||connecting}>{demo?<CircleStop size={14}/>:<Play size={14}/>} {demo?(zh?'停止演示':'Stop demo'):(zh?'运行演示':'Run demo')}</Button></div>} onDrop={dropComponent} onRemove={(id)=>setWorkspaceItems((current)=>current.filter((item)=>item.id!==id))} onSendPid={sendPid} onSendCommand={sendCommand} onPanOffset={setPanOffset} onVerticalPan={setVerticalPan} onTogglePlotPaused={()=>setPlotPaused((value)=>!value)} onResetView={resetPlotView} onClearPlot={()=>{clearPlotData();setPanOffset(0);}}/></div></ResizablePanel><ResizableHandle withHandle className="sm-stack-resize-handle" aria-label={zh?'上下拖动调整控制台和终端高度':'Drag vertically to resize the console and terminal'}/><ResizablePanel id="telemetry-terminal" defaultSize="36%" minSize="22%"><div className="sm-terminal-panel-wrap">{terminalPanel}</div></ResizablePanel></ResizablePanelGroup>
         {error&&<div className="sm-error" role="alert">{error}<button onClick={()=>setError('')}>{zh?'关闭':'Dismiss'}</button></div>}</section>
     </div>
   </main>;
